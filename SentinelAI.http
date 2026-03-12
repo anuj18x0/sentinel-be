@@ -1,0 +1,6 @@
+@SentinelAI_HostAddress = http://localhost:5269
+
+GET {{SentinelAI_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
