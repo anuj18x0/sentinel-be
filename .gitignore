@@ -22,6 +22,7 @@ obj/
 
 # Secrets and environment
 appsettings.Development.json
+appsettings.json
 secrets.json
 
 # OS files
