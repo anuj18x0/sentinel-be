@@ -44,7 +44,7 @@ namespace SentinelAI.Controllers
             [FromQuery] int hours = 24)
         {
             var since = DateTime.UtcNow.AddHours(-hours);
-            var anomalies = await _db.ApiLogs
+            var anomalies = await _db.api_logs
                 .Include(l => l.Api)
                 .Where(l => l.IsAnomaly && l.Timestamp >= since)
                 .OrderByDescending(l => l.Timestamp)
@@ -64,7 +64,7 @@ namespace SentinelAI.Controllers
         [HttpGet("predictions")]
         public async Task<ActionResult> GetFailurePredictions()
         {
-            var apis = await _db.Apis.Where(a => a.IsActive).ToListAsync();
+            var apis = await _db.apis.Where(a => a.IsActive).ToListAsync();
             var predictions = new List<object>();
 
             foreach (var api in apis)

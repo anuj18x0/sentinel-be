@@ -51,7 +51,7 @@ namespace SentinelAI.Services
             var db = scope.ServiceProvider.GetRequiredService<SentinelDbContext>();
 
             // Get recent logs for ML analysis
-            var recentLogs = await db.ApiLogs
+            var recentLogs = await db.api_logs
                 .Where(l => l.ApiId == log.ApiId && l.Id != log.Id)
                 .OrderByDescending(l => l.Timestamp)
                 .Take(RollingWindowSize)
@@ -102,21 +102,33 @@ namespace SentinelAI.Services
             if (isAnomaly)
             {
                 // Mark the log
-                var logEntry = await db.ApiLogs.FindAsync(log.Id);
+                var logEntry = await db.api_logs.FindAsync(log.Id);
                 if (logEntry != null) logEntry.IsAnomaly = true;
 
-                // Create incident
-                var api = await db.Apis.FindAsync(log.ApiId);
-                var incident = new Incident
-                {
-                    ApiId = log.ApiId,
-                    IncidentType = incidentType,
-                    Severity = severity,
-                    Timestamp = DateTime.UtcNow,
-                    AiSummary = GenerateSummary(api?.Name ?? "Unknown", log, rollingAvg, incidentType)
-                };
+                // ── Deduplication: skip if same API already has an unresolved incident ──
+                var existingIncident = await db.incidents
+                    .AnyAsync(i => i.ApiId == log.ApiId && i.IncidentType == incidentType && !i.IsResolved);
 
-                db.Incidents.Add(incident);
+                if (!existingIncident)
+                {
+                    var api = await db.apis.FindAsync(log.ApiId);
+                    var incident = new Incident
+                    {
+                        ApiId = log.ApiId,
+                        IncidentType = incidentType,
+                        Severity = severity,
+                        Timestamp = DateTime.UtcNow,
+                        AiSummary = GenerateSummary(api?.Name ?? "Unknown", log, rollingAvg, incidentType)
+                    };
+
+                    db.incidents.Add(incident);
+                    _logger.LogWarning("New incident created for API {ApiId}: {Type}", log.ApiId, incidentType);
+                }
+                else
+                {
+                    _logger.LogInformation("Skipped duplicate incident for API {ApiId}: {Type} (unresolved exists)", log.ApiId, incidentType);
+                }
+
                 await db.SaveChangesAsync();
             }
 
@@ -185,7 +197,7 @@ namespace SentinelAI.Services
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<SentinelDbContext>();
 
-            var recentLogs = await db.ApiLogs
+            var recentLogs = await db.api_logs
                 .Where(l => l.ApiId == apiId)
                 .OrderByDescending(l => l.Timestamp)
                 .Take(50)

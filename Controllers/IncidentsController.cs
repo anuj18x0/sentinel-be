@@ -24,7 +24,7 @@ namespace SentinelAI.Controllers
             [FromQuery] int page = 1,
             [FromQuery] int pageSize = 20)
         {
-            var query = _db.Incidents.Include(i => i.Api).AsQueryable();
+            var query = _db.incidents.Include(i => i.Api).AsQueryable();
 
             if (apiId.HasValue)
                 query = query.Where(i => i.ApiId == apiId.Value);
@@ -47,7 +47,7 @@ namespace SentinelAI.Controllers
         [HttpPatch("{id}/resolve")]
         public async Task<IActionResult> Resolve(int id)
         {
-            var incident = await _db.Incidents.FindAsync(id);
+            var incident = await _db.incidents.FindAsync(id);
             if (incident == null) return NotFound();
 
             incident.IsResolved = true;

@@ -19,12 +19,12 @@ namespace SentinelAI.Controllers
         [HttpGet]
         public async Task<ActionResult<List<ApiResponse>>> GetAll()
         {
-            var apis = await _db.Apis.ToListAsync();
+            var apis = await _db.apis.ToListAsync();
             var responses = new List<ApiResponse>();
 
             foreach (var api in apis)
             {
-                var lastLog = await _db.ApiLogs
+                var lastLog = await _db.api_logs
                     .Where(l => l.ApiId == api.Id)
                     .OrderByDescending(l => l.Timestamp)
                     .FirstOrDefaultAsync();
@@ -49,10 +49,10 @@ namespace SentinelAI.Controllers
         [HttpGet("{id}")]
         public async Task<ActionResult<ApiResponse>> GetById(int id)
         {
-            var api = await _db.Apis.FindAsync(id);
+            var api = await _db.apis.FindAsync(id);
             if (api == null) return NotFound();
 
-            var lastLog = await _db.ApiLogs
+            var lastLog = await _db.api_logs
                 .Where(l => l.ApiId == api.Id)
                 .OrderByDescending(l => l.Timestamp)
                 .FirstOrDefaultAsync();
@@ -82,7 +82,7 @@ namespace SentinelAI.Controllers
                 CreatedAt = DateTime.UtcNow
             };
 
-            _db.Apis.Add(api);
+            _db.apis.Add(api);
             await _db.SaveChangesAsync();
 
             return CreatedAtAction(nameof(GetById), new { id = api.Id }, new ApiResponse
@@ -100,7 +100,7 @@ namespace SentinelAI.Controllers
         [HttpPut("{id}")]
         public async Task<ActionResult<ApiResponse>> Update(int id, [FromBody] UpdateApiRequest request)
         {
-            var api = await _db.Apis.FindAsync(id);
+            var api = await _db.apis.FindAsync(id);
             if (api == null) return NotFound();
 
             if (request.Name != null) api.Name = request.Name;
@@ -125,10 +125,10 @@ namespace SentinelAI.Controllers
         [HttpDelete("{id}")]
         public async Task<IActionResult> Delete(int id)
         {
-            var api = await _db.Apis.FindAsync(id);
+            var api = await _db.apis.FindAsync(id);
             if (api == null) return NotFound();
 
-            _db.Apis.Remove(api);
+            _db.apis.Remove(api);
             await _db.SaveChangesAsync();
 
             return NoContent();
@@ -138,8 +138,8 @@ namespace SentinelAI.Controllers
         public async Task<ActionResult<DashboardStats>> GetDashboardStats()
         {
             var today = DateTime.UtcNow.Date;
-            var apis = await _db.Apis.ToListAsync();
-            var todayLogs = await _db.ApiLogs.Where(l => l.Timestamp >= today).ToListAsync();
+            var apis = await _db.apis.ToListAsync();
+            var todayLogs = await _db.api_logs.Where(l => l.Timestamp >= today).ToListAsync();
 
             int healthy = 0, unhealthy = 0;
             foreach (var api in apis)
@@ -160,7 +160,7 @@ namespace SentinelAI.Controllers
                 HealthyApis = healthy,
                 UnhealthyApis = unhealthy,
                 AnomaliesDetectedToday = todayLogs.Count(l => l.IsAnomaly),
-                ActiveIncidents = await _db.Incidents.CountAsync(i => !i.IsResolved),
+                ActiveIncidents = await _db.incidents.CountAsync(i => !i.IsResolved),
                 AverageLatency = todayLogs.Any() ? todayLogs.Average(l => l.ResponseTime) : 0
             });
         }

@@ -77,14 +77,14 @@ namespace SentinelAI.Services
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<SentinelDbContext>();
-            return await db.Apis.Where(a => a.IsActive).ToListAsync();
+            return await db.apis.Where(a => a.IsActive).ToListAsync();
         }
 
         public async Task SaveLogAsync(ApiLog log)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<SentinelDbContext>();
-            db.ApiLogs.Add(log);
+            db.api_logs.Add(log);
             await db.SaveChangesAsync();
         }
     }

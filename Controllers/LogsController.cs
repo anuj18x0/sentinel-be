@@ -25,7 +25,7 @@ namespace SentinelAI.Controllers
             [FromQuery] int page = 1,
             [FromQuery] int pageSize = 50)
         {
-            var query = _db.ApiLogs.Include(l => l.Api).AsQueryable();
+            var query = _db.api_logs.Include(l => l.Api).AsQueryable();
 
             if (apiId.HasValue)
                 query = query.Where(l => l.ApiId == apiId.Value);
@@ -57,7 +57,7 @@ namespace SentinelAI.Controllers
         public async Task<ActionResult> GetChartData(int apiId, [FromQuery] int hours = 24)
         {
             var since = DateTime.UtcNow.AddHours(-hours);
-            var logs = await _db.ApiLogs
+            var logs = await _db.api_logs
                 .Where(l => l.ApiId == apiId && l.Timestamp >= since)
                 .OrderBy(l => l.Timestamp)
                 .Select(l => new
@@ -76,7 +76,7 @@ namespace SentinelAI.Controllers
         public async Task<ActionResult> GetLatencyOverview([FromQuery] int hours = 24)
         {
             var since = DateTime.UtcNow.AddHours(-hours);
-            var logs = await _db.ApiLogs
+            var logs = await _db.api_logs
                 .Include(l => l.Api)
                 .Where(l => l.Timestamp >= since)
                 .OrderBy(l => l.Timestamp)

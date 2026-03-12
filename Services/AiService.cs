@@ -1,16 +1,18 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using SentinelAI.Data;
 
 namespace SentinelAI.Services
 {
     /// <summary>
-    /// AI service powered by Google Gemini API.
-    /// Uses RAG-style context injection: gathers real monitoring data from the database,
-    /// builds a context prompt, and sends it to Gemini for analysis.
-    /// Falls back to built-in rule-based analysis if API key is not configured.
+    /// AI service with optimized RAG pipeline.
+    /// - Caches monitoring context for 30 seconds to avoid redundant DB queries.
+    /// - Caches LLM responses for 60 seconds for identical questions.
+    /// - Fixes N+1 query pattern in context building.
+    /// - Graceful fallback: RAG → Gemini → Built-in.
     /// </summary>
     public class AiService
     {
@@ -18,6 +20,14 @@ namespace SentinelAI.Services
         private readonly ILogger<AiService> _logger;
         private readonly IConfiguration _configuration;
         private readonly IHttpClientFactory _httpClientFactory;
+
+        // ── Caches ────────────────────────────────────────────────────
+        private string? _cachedContext;
+        private DateTime _contextCacheExpiry = DateTime.MinValue;
+        private static readonly TimeSpan ContextCacheTtl = TimeSpan.FromSeconds(30);
+
+        private static readonly ConcurrentDictionary<string, (string answer, DateTime expiry)> _responseCache = new();
+        private static readonly TimeSpan ResponseCacheTtl = TimeSpan.FromSeconds(60);
 
         public AiService(
             IServiceScopeFactory scopeFactory,
@@ -31,100 +41,190 @@ namespace SentinelAI.Services
             _httpClientFactory = httpClientFactory;
         }
 
-        /// <summary>
-        /// Process a natural language question about system health.
-        /// Uses Gemini API with RAG context from monitoring data.
-        /// </summary>
         public async Task<string> AskAsync(string question)
         {
-            var apiKey = _configuration["AiService:GeminiApiKey"];
-            var provider = _configuration["AiService:Provider"] ?? "builtin";
-
-            // Build monitoring context from database (RAG)
-            var context = await BuildMonitoringContextAsync();
-
-            // If Gemini is configured and has a valid key, use it
-            if (provider == "gemini" && !string.IsNullOrEmpty(apiKey) && apiKey != "PASTE_YOUR_GEMINI_API_KEY_HERE")
+            // ── 1. Check response cache first ─────────────────────────
+            var cacheKey = question.Trim().ToLowerInvariant();
+            if (_responseCache.TryGetValue(cacheKey, out var cached) && cached.expiry > DateTime.UtcNow)
             {
-                return await AskGeminiAsync(question, context, apiKey);
+                _logger.LogInformation("Cache hit for question: {Question}", question);
+                return cached.answer;
             }
 
-            // Fallback to built-in rule-based analysis
-            return await BuiltInAnalysisAsync(question);
+            var apiKey = _configuration["AiService:GeminiApiKey"];
+            var provider = _configuration["AiService:Provider"] ?? "builtin";
+            var ragUrl = _configuration["AiService:RagServiceUrl"];
+
+            // ── 2. Build or reuse cached monitoring context ───────────
+            var context = await GetCachedContextAsync();
+
+            string answer;
+
+            // ── 3. Try RAG → Gemini → Built-in ───────────────────────
+            if (!string.IsNullOrEmpty(ragUrl))
+            {
+                var ragResponse = await CallRagServiceAsync(question, context, ragUrl);
+                if (ragResponse != null) { answer = ragResponse; goto CacheAndReturn; }
+            }
+
+            if (provider == "gemini" && !string.IsNullOrEmpty(apiKey) && apiKey != "PASTE_YOUR_GEMINI_API_KEY_HERE")
+            {
+                answer = await AskGeminiAsync(question, context, apiKey);
+                goto CacheAndReturn;
+            }
+
+            answer = await BuiltInAnalysisAsync(question);
+
+        CacheAndReturn:
+            _responseCache[cacheKey] = (answer, DateTime.UtcNow.Add(ResponseCacheTtl));
+            // Evict stale cache entries periodically
+            if (_responseCache.Count > 100)
+            {
+                foreach (var key in _responseCache.Keys.ToList())
+                    if (_responseCache.TryGetValue(key, out var v) && v.expiry < DateTime.UtcNow)
+                        _responseCache.TryRemove(key, out _);
+            }
+            return answer;
+        }
+
+        // ── Cached context builder ────────────────────────────────────
+        private async Task<string> GetCachedContextAsync()
+        {
+            if (_cachedContext != null && _contextCacheExpiry > DateTime.UtcNow)
+                return _cachedContext;
+
+            _cachedContext = await BuildMonitoringContextAsync();
+            _contextCacheExpiry = DateTime.UtcNow.Add(ContextCacheTtl);
+            return _cachedContext;
+        }
+
+        private async Task<string?> CallRagServiceAsync(string question, string context, string ragUrl)
+        {
+            try
+            {
+                using var client = _httpClientFactory.CreateClient();
+                client.Timeout = TimeSpan.FromSeconds(15);
+
+                var payload = new
+                {
+                    session_id = "default-session",
+                    question = question,
+                    context = context
+                };
+
+                var json = JsonSerializer.Serialize(payload);
+                var content = new StringContent(json, Encoding.UTF8, "application/json");
+
+                var response = await client.PostAsync(ragUrl + "/query", content);
+
+                if (response.IsSuccessStatusCode)
+                {
+                    var responseBody = await response.Content.ReadAsStringAsync();
+                    using var doc = JsonDocument.Parse(responseBody);
+                    return doc.RootElement.GetProperty("answer").GetString();
+                }
+
+                _logger.LogWarning("RAG service returned error: {StatusCode}", response.StatusCode);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error calling Python RAG service");
+                return null;
+            }
         }
 
         /// <summary>
-        /// Builds a RAG context string from real-time monitoring data.
-        /// This is injected into the Gemini prompt so the LLM has full visibility into system state.
+        /// Optimized context builder — uses batch queries instead of N+1 per-API loops.
         /// </summary>
         private async Task<string> BuildMonitoringContextAsync()
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<SentinelDbContext>();
 
-            var apis = await db.Apis.ToListAsync();
-            var totalLogsToday = await db.ApiLogs.CountAsync(l => l.Timestamp >= DateTime.UtcNow.Date);
-            var anomaliesToday = await db.ApiLogs.CountAsync(l => l.IsAnomaly && l.Timestamp >= DateTime.UtcNow.Date);
-            var activeIncidents = await db.Incidents.Where(i => !i.IsResolved).CountAsync();
+            var utcNow = DateTime.UtcNow;
+            var todayStart = utcNow.Date;
+            var last24h = utcNow.AddHours(-24);
+            var last1h = utcNow.AddHours(-1);
 
-            // Recent anomalies (last 24h)
-            var recentAnomalies = await db.ApiLogs
-                .Include(l => l.Api)
-                .Where(l => l.IsAnomaly && l.Timestamp >= DateTime.UtcNow.AddHours(-24))
-                .OrderByDescending(l => l.Timestamp)
-                .Take(20)
+            // ── Single batch: all APIs ────────────────────────────────
+            var apis = await db.apis.AsNoTracking().ToListAsync();
+
+            // ── Single query: today's counts ──────────────────────────
+            var todayStats = await db.api_logs
+                .Where(l => l.Timestamp >= todayStart)
+                .GroupBy(l => 1)
+                .Select(g => new
+                {
+                    TotalLogs = g.Count(),
+                    Anomalies = g.Count(l => l.IsAnomaly)
+                })
+                .FirstOrDefaultAsync();
+
+            var activeIncidents = await db.incidents.CountAsync(i => !i.IsResolved);
+
+            // ── Single query: latest log per API (replaces N+1) ──────
+            var latestLogs = await db.api_logs
+                .AsNoTracking()
+                .GroupBy(l => l.ApiId)
+                .Select(g => g.OrderByDescending(l => l.Timestamp).First())
                 .ToListAsync();
 
-            // Recent incidents (last 24h)
-            var recentIncidents = await db.Incidents
+            // ── Single query: avg latency per API in last hour ───────
+            var avgLatencies = await db.api_logs
+                .Where(l => l.Timestamp >= last1h)
+                .GroupBy(l => l.ApiId)
+                .Select(g => new { ApiId = g.Key, AvgLatency = g.Average(l => l.ResponseTime) })
+                .ToDictionaryAsync(x => x.ApiId, x => x.AvgLatency);
+
+            // ── Single query: recent anomalies (24h) ─────────────────
+            var recentAnomalies = await db.api_logs
+                .Include(l => l.Api)
+                .AsNoTracking()
+                .Where(l => l.IsAnomaly && l.Timestamp >= last24h)
+                .OrderByDescending(l => l.Timestamp)
+                .Take(10)
+                .ToListAsync();
+
+            // ── Single query: recent incidents (24h) ─────────────────
+            var recentIncidents = await db.incidents
                 .Include(i => i.Api)
-                .Where(i => i.Timestamp >= DateTime.UtcNow.AddHours(-24))
+                .AsNoTracking()
+                .Where(i => i.Timestamp >= last24h)
                 .OrderByDescending(i => i.Timestamp)
                 .Take(10)
                 .ToListAsync();
 
-            // Latest log per API for current status
-            var latestPerApi = new List<string>();
-            foreach (var api in apis)
-            {
-                var lastLog = await db.ApiLogs
-                    .Where(l => l.ApiId == api.Id)
-                    .OrderByDescending(l => l.Timestamp)
-                    .FirstOrDefaultAsync();
-
-                var avgLatency = await db.ApiLogs
-                    .Where(l => l.ApiId == api.Id && l.Timestamp >= DateTime.UtcNow.AddHours(-1))
-                    .AverageAsync(l => (double?)l.ResponseTime) ?? 0;
-
-                latestPerApi.Add(
-                    $"  - {api.Name} ({api.Url}): " +
-                    $"Last status={lastLog?.StatusCode.ToString() ?? "N/A"}, " +
-                    $"Last latency={lastLog?.ResponseTime.ToString("F0") ?? "N/A"}ms, " +
-                    $"1h avg={avgLatency:F0}ms, " +
-                    $"Active={api.IsActive}");
-            }
-
-            var sb = new StringBuilder();
+            // ── Build context string ──────────────────────────────────
+            var sb = new StringBuilder(1024);
             sb.AppendLine("=== SENTINEL AI MONITORING DATA (LIVE) ===");
-            sb.AppendLine($"Timestamp: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC");
+            sb.AppendLine($"Timestamp: {utcNow:yyyy-MM-dd HH:mm:ss} UTC");
             sb.AppendLine($"Total monitored APIs: {apis.Count} ({apis.Count(a => a.IsActive)} active)");
-            sb.AppendLine($"Total checks today: {totalLogsToday}");
-            sb.AppendLine($"Anomalies today: {anomaliesToday}");
+            sb.AppendLine($"Total checks today: {todayStats?.TotalLogs ?? 0}");
+            sb.AppendLine($"Anomalies today: {todayStats?.Anomalies ?? 0}");
             sb.AppendLine($"Active incidents: {activeIncidents}");
             sb.AppendLine();
             sb.AppendLine("── Current API Status ──");
-            sb.AppendLine(string.Join("\n", latestPerApi));
+
+            foreach (var api in apis)
+            {
+                var lastLog = latestLogs.FirstOrDefault(l => l.ApiId == api.Id);
+                avgLatencies.TryGetValue(api.Id, out var avgLat);
+                sb.AppendLine(
+                    $"  - {api.Name} ({api.Url}): " +
+                    $"Last status={lastLog?.StatusCode.ToString() ?? "N/A"}, " +
+                    $"Last latency={lastLog?.ResponseTime.ToString("F0") ?? "N/A"}ms, " +
+                    $"1h avg={avgLat:F0}ms, Active={api.IsActive}");
+            }
 
             if (recentAnomalies.Any())
             {
                 sb.AppendLine();
                 sb.AppendLine("── Recent Anomalies (24h) ──");
-                foreach (var a in recentAnomalies.Take(10))
+                foreach (var a in recentAnomalies)
                 {
                     sb.AppendLine($"  - [{a.Timestamp:HH:mm:ss}] {a.Api.Name}: HTTP {a.StatusCode}, {a.ResponseTime:F0}ms{(a.ErrorMessage != null ? $" — {a.ErrorMessage}" : "")}");
                 }
-                if (recentAnomalies.Count > 10)
-                    sb.AppendLine($"  ... and {recentAnomalies.Count - 10} more");
             }
 
             if (recentIncidents.Any())
@@ -140,14 +240,11 @@ namespace SentinelAI.Services
             return sb.ToString();
         }
 
-        /// <summary>
-        /// Sends the question + RAG context to Google Gemini API.
-        /// </summary>
         private async Task<string> AskGeminiAsync(string question, string context, string apiKey)
         {
             try
             {
-                var model = _configuration["AiService:GeminiModel"] ?? "gemini-2.0-flash";
+                var model = _configuration["AiService:GeminiModel"] ?? "gemini-2.5-flash";
                 var url = $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={apiKey}";
 
                 var systemPrompt =
@@ -187,7 +284,6 @@ namespace SentinelAI.Services
                     return await BuiltInAnalysisAsync(question);
                 }
 
-                // Parse Gemini response
                 using var doc = JsonDocument.Parse(responseBody);
                 var candidates = doc.RootElement.GetProperty("candidates");
                 var firstCandidate = candidates[0];
@@ -203,9 +299,6 @@ namespace SentinelAI.Services
             }
         }
 
-        /// <summary>
-        /// Built-in rule-based analysis as fallback when Gemini is unavailable.
-        /// </summary>
         private async Task<string> BuiltInAnalysisAsync(string question)
         {
             using var scope = _scopeFactory.CreateScope();
@@ -214,7 +307,7 @@ namespace SentinelAI.Services
 
             if (questionLower.Contains("highest latency") || questionLower.Contains("slowest"))
             {
-                var todayLogs = await db.ApiLogs
+                var todayLogs = await db.api_logs
                     .Include(l => l.Api)
                     .Where(l => l.Timestamp >= DateTime.UtcNow.Date)
                     .OrderByDescending(l => l.ResponseTime)
@@ -235,7 +328,7 @@ namespace SentinelAI.Services
                 var since = questionLower.Contains("week") ? DateTime.UtcNow.AddDays(-7) : DateTime.UtcNow.Date;
                 var label = questionLower.Contains("week") ? "this week" : "today";
 
-                var anomalies = await db.ApiLogs
+                var anomalies = await db.api_logs
                     .Include(l => l.Api)
                     .Where(l => l.IsAnomaly && l.Timestamp >= since)
                     .OrderByDescending(l => l.Timestamp)
@@ -253,7 +346,7 @@ namespace SentinelAI.Services
 
             if (questionLower.Contains("fail") || questionLower.Contains("error") || questionLower.Contains("down"))
             {
-                var incidents = await db.Incidents
+                var incidents = await db.incidents
                     .Include(i => i.Api)
                     .Where(i => i.Timestamp >= DateTime.UtcNow.AddDays(-1))
                     .OrderByDescending(i => i.Timestamp)
@@ -268,10 +361,10 @@ namespace SentinelAI.Services
 
             if (questionLower.Contains("status") || questionLower.Contains("health") || questionLower.Contains("overview"))
             {
-                var apis = await db.Apis.ToListAsync();
-                var totalLogs = await db.ApiLogs.CountAsync(l => l.Timestamp >= DateTime.UtcNow.Date);
-                var totalAnomalies = await db.ApiLogs.CountAsync(l => l.IsAnomaly && l.Timestamp >= DateTime.UtcNow.Date);
-                var activeIncidents = await db.Incidents.CountAsync(i => !i.IsResolved);
+                var apis = await db.apis.ToListAsync();
+                var totalLogs = await db.api_logs.CountAsync(l => l.Timestamp >= DateTime.UtcNow.Date);
+                var totalAnomalies = await db.api_logs.CountAsync(l => l.IsAnomaly && l.Timestamp >= DateTime.UtcNow.Date);
+                var activeIncidents = await db.incidents.CountAsync(i => !i.IsResolved);
 
                 return $"**System Overview:**\n" +
                        $"• Monitored APIs: {apis.Count} ({apis.Count(a => a.IsActive)} active)\n" +

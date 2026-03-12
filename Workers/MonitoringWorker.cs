@@ -1,4 +1,7 @@
+using Microsoft.EntityFrameworkCore;
+using SentinelAI.Data;
 using SentinelAI.Services;
+using System.Collections.Concurrent;
 
 namespace SentinelAI.Workers
 {
@@ -8,6 +11,9 @@ namespace SentinelAI.Workers
         private readonly MonitoringService _monitoringService;
         private readonly AnomalyDetectionService _anomalyDetectionService;
         private readonly ILogger<MonitoringWorker> _logger;
+
+        // Track last check time per API for per-API interval support
+        private readonly ConcurrentDictionary<int, DateTime> _lastChecked = new();
 
         public MonitoringWorker(
             IServiceScopeFactory scopeFactory,
@@ -31,11 +37,20 @@ namespace SentinelAI.Workers
                 try
                 {
                     var apis = await _monitoringService.GetActiveApisAsync();
-                    _logger.LogInformation("Checking {Count} active APIs...", apis.Count);
 
                     foreach (var api in apis)
                     {
                         if (stoppingToken.IsCancellationRequested) break;
+
+                        // ── Per-API interval check ────────────────────────
+                        var now = DateTime.UtcNow;
+                        var lastCheck = _lastChecked.GetValueOrDefault(api.Id, DateTime.MinValue);
+                        var intervalSeconds = api.CheckInterval > 0 ? api.CheckInterval : 30;
+
+                        if ((now - lastCheck).TotalSeconds < intervalSeconds)
+                            continue; // Not time yet for this API
+
+                        _lastChecked[api.Id] = now;
 
                         try
                         {
@@ -43,10 +58,9 @@ namespace SentinelAI.Workers
                             await _monitoringService.SaveLogAsync(log);
 
                             _logger.LogInformation(
-                                "API '{Name}' → {StatusCode} in {ResponseTime:F0}ms",
-                                api.Name, log.StatusCode, log.ResponseTime);
+                                "API '{Name}' → {StatusCode} in {ResponseTime:F0}ms (interval: {Interval}s)",
+                                api.Name, log.StatusCode, log.ResponseTime, intervalSeconds);
 
-                            // Run anomaly detection
                             var isAnomaly = await _anomalyDetectionService.AnalyzeAsync(log);
                             if (isAnomaly)
                             {
@@ -64,8 +78,8 @@ namespace SentinelAI.Workers
                     _logger.LogError(ex, "Error in monitoring cycle");
                 }
 
-                // Wait 30 seconds before next cycle
-                await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+                // Tick every 1 second to allow fine-grained per-API intervals
+                await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
             }
 
             _logger.LogInformation("MonitoringWorker stopped.");
