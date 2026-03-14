@@ -4,6 +4,9 @@ using SentinelAI.Services;
 using SentinelAI.Workers;
 using System.Text.Json.Serialization;
 
+// Load .env file (for secrets like GEMINI_API_KEY)
+DotNetEnv.Env.Load();
+
 var builder = WebApplication.CreateBuilder(args);
 
 // ── Database (PostgreSQL) ─────────────────────────────────────────

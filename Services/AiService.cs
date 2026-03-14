@@ -51,7 +51,9 @@ namespace SentinelAI.Services
                 return cached.answer;
             }
 
-            var apiKey = _configuration["AiService:GeminiApiKey"];
+            // Read API key from env var first, then fall back to appsettings
+            var apiKey = Environment.GetEnvironmentVariable("GEMINI_API_KEY")
+                         ?? _configuration["AiService:GeminiApiKey"];
             var provider = _configuration["AiService:Provider"] ?? "builtin";
             var ragUrl = _configuration["AiService:RagServiceUrl"];
 
@@ -64,7 +66,13 @@ namespace SentinelAI.Services
             if (!string.IsNullOrEmpty(ragUrl))
             {
                 var ragResponse = await CallRagServiceAsync(question, context, ragUrl);
-                if (ragResponse != null) { answer = ragResponse; goto CacheAndReturn; }
+                if (ragResponse != null && 
+                    !ragResponse.Trim().Equals("insufficient data", StringComparison.OrdinalIgnoreCase) &&
+                    !ragResponse.Contains("No related incidents", StringComparison.OrdinalIgnoreCase)) 
+                { 
+                    answer = ragResponse; 
+                    goto CacheAndReturn; 
+                }
             }
 
             if (provider == "gemini" && !string.IsNullOrEmpty(apiKey) && apiKey != "PASTE_YOUR_GEMINI_API_KEY_HERE")
